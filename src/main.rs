@@ -15,7 +15,7 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 180;
 const SCALE: Scale = Scale::X4;
 
-const MAX_ITERATONS: usize = 100;
+const MAX_ITERATONS: usize = 200;
 
 fn hit_aabb(
     min: Vec3Simd,
@@ -187,8 +187,8 @@ fn main() {
     const MOUSE_SENSITIVITY: f32 = 0.2;
 
     let mut camera = Camera::new(
-        vec3(-2.0, 3.0, -2.0),
-        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, (VOLUME_EDGE / 2) as f32, 0.0),
+        vec3((VOLUME_EDGE / 2) as f32, 0.0, (VOLUME_EDGE / 2) as f32),
         90.0_f32.to_radians(),
         WIDTH as f32 / HEIGHT as f32,
     );
@@ -202,7 +202,7 @@ fn main() {
     const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE;
 
     const VOLUME_EDGE: i32 = 32;
-    let volume_center = vec3(0.0, 0.0, 0.0);
+    let volume_center = Vec3::splat((VOLUME_EDGE / 2) as f32) * VOXEL_SIZE;
     let volume_min = volume_center - (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
     let volume_max = volume_center + (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
     let mut volume: [u32; VOLUME_EDGE.pow(3) as usize] = [0; VOLUME_EDGE.pow(3) as usize]; // 4x4x4 volume
@@ -211,9 +211,14 @@ fn main() {
             for k in 0..VOLUME_EDGE {
                 let local_coord = Vec3::new(i as f32, j as f32, k as f32) + 0.5;
                 let centered_coord = local_coord - (VOLUME_EDGE / 2) as f32;
-                if j < VOLUME_EDGE / 2 {
-                    let ratio = centered_coord.length() / VOLUME_EDGE as f32;
-                    let color = Vec3::splat(ratio);
+                if centered_coord.length() >= VOLUME_EDGE as f32 * 0.7 {
+                    // let ratio = centered_coord.length() / VOLUME_EDGE as f32;
+                    // let mut color = Vec3::splat(ratio);
+                    let color = vec3(
+                        i as f32 / VOLUME_EDGE as f32,
+                        j as f32 / VOLUME_EDGE as f32,
+                        k as f32 / VOLUME_EDGE as f32,
+                    );
                     let color_r = ((color.x * 255.0f32) as u32) << 16; // 0R00
                     let color_g = ((color.y * 255.0f32) as u32) << 08; // 00G0
                     let color_b = ((color.z * 255.0f32) as u32) << 00; // 000B
@@ -282,7 +287,7 @@ fn main() {
 
         let dir = pos.normalize();
         let current_pitch = dir.y.clamp(-1.0, 1.0).asin();
-        let max_pitch = std::f32::consts::FRAC_PI_2 - 30.0_f32.to_radians();
+        let max_pitch = std::f32::consts::FRAC_PI_2 - 1.0_f32.to_radians();
         let min_pitch = -max_pitch;
         let target_pitch = (current_pitch - rotation.x).clamp(min_pitch, max_pitch);
         let clamped_rot_x = current_pitch - target_pitch;
@@ -323,7 +328,7 @@ fn main() {
                 let mut color = bg_color;
 
                 // Volume
-                let (tmin, tmax, tnear) = hit_aabb(
+                let (_tmin, _tmax, tnear) = hit_aabb(
                     Vec3Simd::from(volume_min),
                     Vec3Simd::from(volume_max),
                     Vec3Simd::from(camera.origin),
@@ -337,17 +342,14 @@ fn main() {
                     !last_step_x & bytemuck::cast::<f32x16, i32x16>(tnear.y.simd_ge(tnear.z));
                 let mut last_step_z = !last_step_x & !last_step_y;
 
+                let mut flipped = i32x16::ZERO;
+
                 let grid_origin = camera.origin * INV_VOXEL_SIZE;
                 let grid_min = (volume_min * INV_VOXEL_SIZE).round();
 
                 let mut voxel = IVec3Simd::from(grid_origin.floor().as_ivec3());
 
-                // if to_dbg {
-                //     dbg!(tmin, tmax);
-                //     dbg!(intersection_coord);
-                // }
-
-                let step = ray_direction.signum().fast_round_int();
+                let mut step = ray_direction.signum().fast_round_int();
 
                 let t_delta = Vec3Simd::new(
                     ray_direction
@@ -379,13 +381,9 @@ fn main() {
                     ),
                 );
 
-                // if to_dbg {
-                //     dbg!(voxel, step, t_delta, t_max);
-                // }
-
-                let mut active_mask =
-                    bytemuck::cast::<f32x16, i32x16>(tmin.simd_le(tmax) & tmax.is_sign_positive());
-                // let mut active_mask = i32x16::splat(-1);
+                // let mut active_mask =
+                //     bytemuck::cast::<f32x16, i32x16>(tmin.simd_le(tmax) & tmax.is_sign_positive());
+                let mut active_mask = i32x16::splat(-1);
                 let mut hit_data = u32x16::splat(0);
 
                 let mut i = 0;
@@ -428,12 +426,6 @@ fn main() {
                         active_mask &= !hit_mask;
                     }
 
-                    if to_dbg {
-                        dbg!(voxel);
-                        // dbg!(in_bounds);
-                        dbg!(active_mask, indices, sampled, hit_mask, hit_data);
-                    }
-
                     if active_mask.none() {
                         break;
                     }
@@ -450,25 +442,42 @@ fn main() {
                     last_step_y = active_mask.select(i_mask_y, last_step_y);
                     last_step_z = active_mask.select(i_mask_z, last_step_z);
 
-                    // if to_dbg {
-                    //     dbg!(mask_x, mask_y, mask_z);
-                    // }
+                    let half_edge = i32x16::splat(VOLUME_EDGE / 2);
+                    let edge_mask = i32x16::splat(VOLUME_EDGE - 1);
 
                     voxel.x = i_mask_x.select(voxel.x + step.x, voxel.x);
+                    voxel.x = voxel.x & edge_mask; // Modulo wrapping to [0; VOLUME_EDGE[
                     t_max.x = mask_x.select(t_max.x + t_delta.x, t_max.x);
 
                     voxel.y = i_mask_y.select(voxel.y + step.y, voxel.y);
                     t_max.y = mask_y.select(t_max.y + t_delta.y, t_max.y);
 
                     voxel.z = i_mask_z.select(voxel.z + step.z, voxel.z);
+                    voxel.z = voxel.z & edge_mask; // Modulo wrapping to [0; VOLUME_EDGE[
                     t_max.z = mask_z.select(t_max.z + t_delta.z, t_max.z);
+
+                    // Core reflection check (when y drops from 0 to -1)
+                    let hit_core =
+                        voxel.y.simd_lt(i32x16::splat(0)) & active_mask.simd_ne(i32x16::ZERO);
+
+                    if hit_core.any() {
+                        // Stay in layer 0, reverse vertical step direction (-1 -> +1)
+                        voxel.y = hit_core.select(i32x16::splat(0), voxel.y);
+                        step.y = hit_core.select(-step.y, step.y);
+
+                        // Teleport X and Z to the opposite side of the planet
+                        voxel.x = hit_core.select((voxel.x + half_edge) & edge_mask, voxel.x);
+                        voxel.z = hit_core.select((voxel.z + half_edge) & edge_mask, voxel.z);
+
+                        flipped ^= hit_core;
+                    }
 
                     i += 1;
                     iterations = active_mask.simd_ne(0).select(iterations + 1, iterations);
                 }
 
                 if to_dbg {
-                    dbg!(iterations);
+                    dbg!(flipped);
                 }
 
                 let hit_normal = Vec3Simd::new(
@@ -490,9 +499,11 @@ fn main() {
                 );
 
                 // let ambient = bg_color * f32x16::splat(0.3);
-                let ambient = Vec3Simd::from(background_color * 0.3);
+                let ambient = Vec3Simd::from(background_color * 1.0);
 
-                let diffuse = hit_normal
+                let mut view_normal = hit_normal;
+                view_normal.y = flipped.select(-view_normal.y, view_normal.y);
+                let diffuse: Vec3Simd = view_normal
                     .dot(Vec3Simd::from(light_dir))
                     .max(f32x16::splat(0.0))
                     * Vec3Simd::from(light_color);
