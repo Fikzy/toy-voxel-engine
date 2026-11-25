@@ -28,12 +28,26 @@ macro_rules! impl_vec3_simd_base {
             }
 
             #[inline]
-            pub fn clamp_scalar(self, min: $simd_ty, max: $simd_ty) -> Self {
+            pub fn min(self, rhs: $simd_ty) -> Self {
                 Self::new(
-                    self.x.max(min).min(max),
-                    self.y.max(min).min(max),
-                    self.z.max(min).min(max),
+                    self.x.min(rhs),
+                    self.y.min(rhs),
+                    self.z.min(rhs),
                 )
+            }
+
+            #[inline]
+            pub fn max(self, rhs: $simd_ty) -> Self {
+                Self::new(
+                    self.x.max(rhs),
+                    self.y.max(rhs),
+                    self.z.max(rhs),
+                )
+            }
+
+            #[inline]
+            pub fn clamp_scalar(self, min: $simd_ty, max: $simd_ty) -> Self {
+                self.max(min).min(max)
             }
 
             #[inline]
