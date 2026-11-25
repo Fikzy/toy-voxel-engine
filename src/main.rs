@@ -198,7 +198,7 @@ fn main() {
     let light_dir = vec3(-1.0, 1.0, -1.0).normalize();
     let light_color = vec3(1.0, 1.0, 1.0);
 
-    const VOXEL_SIZE: f32 = 1.0 / 8.0;
+    const VOXEL_SIZE: f32 = 1.0;
     const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE;
 
     const VOLUME_EDGE: i32 = 32;
@@ -211,8 +211,14 @@ fn main() {
             for k in 0..VOLUME_EDGE {
                 let local_coord = Vec3::new(i as f32, j as f32, k as f32) + 0.5;
                 let centered_coord = local_coord - (VOLUME_EDGE / 2) as f32;
-                if centered_coord.length() >= (VOLUME_EDGE / 2) as f32 {
-                    volume[(i * VOLUME_EDGE.pow(2) + j * VOLUME_EDGE + k) as usize] = u32::MAX;
+                if j < VOLUME_EDGE / 2 {
+                    let ratio = centered_coord.length() / VOLUME_EDGE as f32;
+                    let color = Vec3::splat(ratio);
+                    let color_r = ((color.x * 255.0f32) as u32) << 16; // 0R00
+                    let color_g = ((color.y * 255.0f32) as u32) << 08; // 00G0
+                    let color_b = ((color.z * 255.0f32) as u32) << 00; // 000B
+                    let color_u32 = color_r | color_g | color_b; // 0RGB
+                    volume[(i * VOLUME_EDGE.pow(2) + j * VOLUME_EDGE + k) as usize] = color_u32;
                 }
             }
         }
@@ -474,8 +480,8 @@ fn main() {
                 let hit_mask = hit_data.simd_ne(0);
 
                 let hit_color_r: u32x16 = (hit_data & (255 << 16)) >> 16; // 0R00
-                let hit_color_g: u32x16 = (hit_data & (255 << 8)) >> 8; // 00G0
-                let hit_color_b: u32x16 = hit_data & 255; // 000B
+                let hit_color_g: u32x16 = (hit_data & (255 << 08)) >> 08; // 00G0
+                let hit_color_b: u32x16 = (hit_data & (255 << 00)) >> 00; // 000B
 
                 let hit_color = Vec3Simd::new(
                     hit_color_r.cast_signed().round_float() / 255.0f32,
