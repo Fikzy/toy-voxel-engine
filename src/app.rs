@@ -1,0 +1,372 @@
+use std::time::{Instant, SystemTime};
+
+use glam::{Vec3, usizevec2, vec3};
+use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
+use wide::{f32x16, i32x16, u32x16};
+
+use crate::camera::Camera;
+use crate::camera::controller::CameraController;
+use crate::vec3simd::{IVec3Simd, Vec3Simd, gather_u32x16};
+
+const WIDTH: usize = 320;
+const HEIGHT: usize = 180;
+const SCALE: Scale = Scale::X4;
+
+const MAX_ITERATONS: usize = 200;
+
+fn hit_aabb(
+    min: Vec3Simd,
+    max: Vec3Simd,
+    ray_origin: Vec3Simd,
+    inv_ray_direction: Vec3Simd,
+) -> (f32x16, f32x16, Vec3Simd) {
+    let mut tmin = f32x16::splat(0.0);
+    let mut tmax = f32x16::splat(f32::MAX);
+    let mut tnear = Vec3Simd::default();
+
+    for i in 0..3 {
+        let ray_origin_componenent = ray_origin.component(i);
+        let dir_inv_component = inv_ray_direction.component(i);
+        let t1 = (min.component(i) - ray_origin_componenent) * dir_inv_component;
+        let t2 = (max.component(i) - ray_origin_componenent) * dir_inv_component;
+
+        let t_near = t1.min(t2);
+        let t_far = t1.max(t2);
+
+        tmin = tmin.max(t_near);
+        tmax = tmax.min(t_far);
+        tnear.set_component(i, t_near);
+    }
+
+    (tmin, tmax, tnear)
+}
+
+pub fn main() {
+    let mut buffer = vec![0u32; WIDTH * HEIGHT];
+
+    let use_avx2: bool = std::is_x86_feature_detected!("avx2");
+
+    let mut window = Window::new(
+        "Toy Voxel Engine",
+        WIDTH,
+        HEIGHT,
+        WindowOptions {
+            resize: false,
+            scale_mode: ScaleMode::Stretch,
+            scale: SCALE,
+            ..WindowOptions::default()
+        },
+    )
+    .expect("Unable to create the window");
+
+    window.set_target_fps(60);
+
+    let mut last_frame = Instant::now();
+
+    let mut time_since_last_metrics = SystemTime::now();
+    let mut average_frame_time = 0.0f64;
+
+    let mut heat_overlay = false;
+
+    let mut camera_controller = CameraController::default();
+    let mut camera = Camera::new(Vec3::ZERO, 75.0_f32.to_radians());
+
+    let background_color = vec3(0.5, 0.7, 1.0);
+
+    let light_dir = vec3(-1.0, 1.0, -1.0).normalize();
+    let light_color = vec3(1.0, 1.0, 1.0);
+
+    const VOXEL_SIZE: f32 = 1.0;
+    const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE;
+
+    const VOLUME_EDGE: i32 = 32;
+    let volume_center = vec3(0.0, 0.0, 0.0);
+    let volume_min = volume_center - (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
+    let volume_max = volume_center + (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
+    let mut volume: [u32; VOLUME_EDGE.pow(3) as usize] = [0; VOLUME_EDGE.pow(3) as usize]; // 4x4x4 volume
+    for i in 0..VOLUME_EDGE {
+        for j in 0..VOLUME_EDGE {
+            for k in 0..VOLUME_EDGE {
+                let local_coord = Vec3::new(i as f32, j as f32, k as f32) + 0.5;
+                let centered_coord = local_coord - (VOLUME_EDGE / 2) as f32;
+                if centered_coord.length() >= VOLUME_EDGE as f32 * 0.65 {
+                    let color = vec3(
+                        i as f32 / VOLUME_EDGE as f32,
+                        j as f32 / VOLUME_EDGE as f32,
+                        k as f32 / VOLUME_EDGE as f32,
+                    )
+                    .clamp(Vec3::splat(0.1), Vec3::splat(1.0));
+                    let color_r = ((color.x * 255.0f32) as u32) << 16; // 0R00
+                    let color_g = ((color.y * 255.0f32) as u32) << 08; // 00G0
+                    let color_b = ((color.z * 255.0f32) as u32) << 00; // 000B
+                    let color_u32 = color_r | color_g | color_b; // 0RGB
+                    volume[(i * VOLUME_EDGE.pow(2) + j * VOLUME_EDGE + k) as usize] = color_u32;
+                }
+            }
+        }
+    }
+
+    let local_x = i32x16::new([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]);
+    let local_y = i32x16::new([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let frame_start = SystemTime::now();
+
+        window
+            .get_keys_pressed(KeyRepeat::No)
+            .iter()
+            .for_each(|key| match key {
+                // Miscs
+                Key::F1 => heat_overlay = !heat_overlay,
+                _ => (),
+            });
+
+        camera_controller.process_inputs(&window);
+
+        let now = Instant::now();
+        camera_controller.update(&mut camera, now - last_frame);
+        last_frame = now;
+
+        let (camera_pixel_delta_u, camera_pixel_delta_v, camera_pixel00_loc) =
+            camera.projection(usizevec2(WIDTH, HEIGHT));
+
+        camera_controller.clear_inputs();
+
+        let patches_to_dbg = vec![
+            // 1 / 4
+            // (WIDTH / 16, HEIGHT / 16),
+            // 1 / 2
+            // (WIDTH / 8, HEIGHT / 8),
+        ];
+
+        // Process image in blocks of 4x4 pixels
+        for chunk_y in 0..(HEIGHT / 4) {
+            for chunk_x in 0..(WIDTH / 4) {
+                let x = i32x16::splat((chunk_x as i32) * 4) + local_x;
+                let y = i32x16::splat((chunk_y as i32) * 4) + local_y;
+
+                let x_f32 = f32x16::from_i32x16(x);
+                let y_f32 = f32x16::from_i32x16(y);
+
+                let _to_dbg = patches_to_dbg.contains(&(chunk_x, chunk_y));
+
+                let pixel_center = Vec3Simd::from(camera_pixel00_loc)
+                    + x_f32 * Vec3Simd::from(camera_pixel_delta_u)
+                    + y_f32 * Vec3Simd::from(camera_pixel_delta_v);
+
+                let ray_direction = (pixel_center - Vec3Simd::from(camera.position)).normalize();
+                let inv_ray_direction = f32x16::splat(1.0) / ray_direction;
+
+                let grad = 0.5 * ray_direction.y + 1.0;
+
+                let bg_color = (1.0 - grad) * 1.0 + grad * Vec3Simd::from(background_color);
+                let mut color = bg_color;
+
+                // Volume
+                let (tmin, tmax, tnear) = hit_aabb(
+                    Vec3Simd::from(volume_min),
+                    Vec3Simd::from(volume_max),
+                    Vec3Simd::from(camera.position),
+                    inv_ray_direction,
+                );
+
+                let mut last_step_x = bytemuck::cast::<f32x16, i32x16>(
+                    tnear.x.simd_ge(tnear.y) & tnear.x.simd_ge(tnear.z),
+                );
+                let mut last_step_y =
+                    !last_step_x & bytemuck::cast::<f32x16, i32x16>(tnear.y.simd_ge(tnear.z));
+                let mut last_step_z = !last_step_x & !last_step_y;
+
+                let grid_origin = camera.position * INV_VOXEL_SIZE;
+                let grid_min = (volume_min * INV_VOXEL_SIZE).round();
+
+                let mut voxel = IVec3Simd::from(grid_origin.floor().as_ivec3());
+
+                let step = ray_direction.signum().fast_round_int();
+
+                let t_delta = Vec3Simd::new(
+                    ray_direction
+                        .x
+                        .simd_ne(0.0)
+                        .select((1.0 / ray_direction.x).abs(), f32x16::splat(1e30f32)),
+                    ray_direction
+                        .y
+                        .simd_ne(0.0)
+                        .select((1.0 / ray_direction.y).abs(), f32x16::splat(1e30f32)),
+                    ray_direction
+                        .z
+                        .simd_ne(0.0)
+                        .select((1.0 / ray_direction.z).abs(), f32x16::splat(1e30f32)),
+                );
+
+                let mut t_max = Vec3Simd::new(
+                    ray_direction.x.is_sign_positive().select(
+                        ((voxel.x + 1).round_float() - grid_origin.x) * t_delta.x,
+                        (grid_origin.x - voxel.x.round_float()) * t_delta.x,
+                    ),
+                    ray_direction.y.is_sign_positive().select(
+                        ((voxel.y + 1).round_float() - grid_origin.y) * t_delta.y,
+                        (grid_origin.y - voxel.y.round_float()) * t_delta.y,
+                    ),
+                    ray_direction.z.is_sign_positive().select(
+                        ((voxel.z + 1).round_float() - grid_origin.z) * t_delta.z,
+                        (grid_origin.z - voxel.z.round_float()) * t_delta.z,
+                    ),
+                );
+
+                let mut active_mask =
+                    bytemuck::cast::<f32x16, i32x16>(tmin.simd_le(tmax) & tmax.is_sign_positive());
+                // let mut active_mask = i32x16::splat(-1);
+                let mut hit_data = u32x16::splat(0);
+
+                let mut i = 0;
+                let mut iterations = i32x16::splat(0);
+                while i < MAX_ITERATONS {
+                    let local_coord = voxel - IVec3Simd::from(grid_min.as_ivec3());
+
+                    let indices = local_coord.x
+                        + local_coord.y * i32x16::splat(VOLUME_EDGE)
+                        + local_coord.z * i32x16::splat(VOLUME_EDGE.pow(2));
+
+                    let in_volume_bounds = local_coord.x.simd_ge(0)
+                        & local_coord.x.simd_lt(VOLUME_EDGE)
+                        & local_coord.y.simd_ge(0)
+                        & local_coord.y.simd_lt(VOLUME_EDGE)
+                        & local_coord.z.simd_ge(0)
+                        & local_coord.z.simd_lt(VOLUME_EDGE);
+
+                    let sampled = if use_avx2 {
+                        gather_u32x16::<true>(
+                            &volume,
+                            bytemuck::cast(indices),
+                            bytemuck::cast(in_volume_bounds & active_mask),
+                        )
+                    } else {
+                        gather_u32x16::<false>(
+                            &volume,
+                            bytemuck::cast(indices),
+                            bytemuck::cast(in_volume_bounds & active_mask),
+                        )
+                    };
+
+                    let hit_mask =
+                        bytemuck::cast::<u32x16, i32x16>(sampled).simd_ne(0) & active_mask;
+
+                    if hit_mask.any() {
+                        hit_data =
+                            bytemuck::cast::<i32x16, u32x16>(hit_mask).select(sampled, hit_data);
+                        // Stop advancing rays that hit a solid voxel
+                        active_mask &= !hit_mask;
+                    }
+
+                    if active_mask.none() {
+                        break;
+                    }
+
+                    let mask_x = t_max.x.simd_lt(t_max.y) & t_max.x.simd_lt(t_max.z);
+                    let mask_y = !mask_x & t_max.y.simd_lt(t_max.z);
+                    let mask_z = !mask_x & !mask_y;
+
+                    let i_mask_x = bytemuck::cast::<f32x16, i32x16>(mask_x) & active_mask;
+                    let i_mask_y = bytemuck::cast::<f32x16, i32x16>(mask_y) & active_mask;
+                    let i_mask_z = bytemuck::cast::<f32x16, i32x16>(mask_z) & active_mask;
+
+                    last_step_x = active_mask.select(i_mask_x, last_step_x);
+                    last_step_y = active_mask.select(i_mask_y, last_step_y);
+                    last_step_z = active_mask.select(i_mask_z, last_step_z);
+
+                    voxel.x = i_mask_x.select(voxel.x + step.x, voxel.x);
+                    t_max.x = mask_x.select(t_max.x + t_delta.x, t_max.x);
+
+                    voxel.y = i_mask_y.select(voxel.y + step.y, voxel.y);
+                    t_max.y = mask_y.select(t_max.y + t_delta.y, t_max.y);
+
+                    voxel.z = i_mask_z.select(voxel.z + step.z, voxel.z);
+                    t_max.z = mask_z.select(t_max.z + t_delta.z, t_max.z);
+
+                    i += 1;
+                    iterations = active_mask.simd_ne(0).select(iterations + 1, iterations);
+                }
+
+                let hit_normal = Vec3Simd::new(
+                    last_step_x.select(-step.x, i32x16::splat(0)).round_float(),
+                    last_step_y.select(-step.y, i32x16::splat(0)).round_float(),
+                    last_step_z.select(-step.z, i32x16::splat(0)).round_float(),
+                );
+
+                let hit_mask = hit_data.simd_ne(0);
+
+                let hit_color_r: u32x16 = (hit_data & (255 << 16)) >> 16; // 0R00
+                let hit_color_g: u32x16 = (hit_data & (255 << 08)) >> 08; // 00G0
+                let hit_color_b: u32x16 = (hit_data & (255 << 00)) >> 00; // 000B
+
+                let hit_color = Vec3Simd::new(
+                    hit_color_r.cast_signed().round_float() / 255.0f32,
+                    hit_color_g.cast_signed().round_float() / 255.0f32,
+                    hit_color_b.cast_signed().round_float() / 255.0f32,
+                );
+
+                // let ambient = bg_color * f32x16::splat(0.3);
+                let ambient = Vec3Simd::from(background_color * 0.3);
+
+                let diffuse = hit_normal
+                    .dot(Vec3Simd::from(light_dir))
+                    .max(f32x16::splat(0.0))
+                    * Vec3Simd::from(light_color);
+
+                color = Vec3Simd::select_scalar(
+                    bytemuck::cast(hit_mask),
+                    (ambient + diffuse) * hit_color,
+                    color,
+                );
+
+                if heat_overlay {
+                    let heat_color = Vec3Simd::new(
+                        iterations.round_float() / 100 as f32,
+                        f32x16::ZERO,
+                        f32x16::ZERO,
+                    );
+
+                    // Alpha blend "heat" (number of iterations per ray) with background
+                    let alpha = 0.3f32;
+                    let blend_color =
+                        f32x16::splat(alpha) * heat_color + (1.0 - f32x16::splat(alpha)) * color;
+                    color = Vec3Simd::select_scalar(bytemuck::cast(hit_mask), blend_color, color);
+                }
+
+                let color_r_int: u32x16 = bytemuck::cast((color.x * 255.0f32).fast_round_int());
+                let color_g_int: u32x16 = bytemuck::cast((color.y * 255.0f32).fast_round_int());
+                let color_b_int: u32x16 = bytemuck::cast((color.z * 255.0f32).fast_round_int());
+
+                // Encode rgb color to single u32 (0RGB format)
+                let color: u32x16 = (color_r_int << 16) | (color_g_int << 8) | color_b_int;
+
+                let color_array: [u32; 16] = color.into();
+
+                for i in 0..4 {
+                    let dst_index = (chunk_y * 4 + i) * WIDTH + chunk_x * 4;
+                    let src_index = i * 4;
+                    buffer[dst_index..(dst_index + 4)]
+                        .copy_from_slice(&color_array[src_index..(src_index + 4)]);
+                }
+            }
+        }
+
+        // Exponential Moving Average frame time
+        average_frame_time +=
+            (frame_start.elapsed().unwrap().as_millis() as f64 - average_frame_time) as f64 * 0.03;
+
+        window.update_with_buffer(&buffer, WIDTH, HEIGHT).unwrap();
+
+        if time_since_last_metrics.elapsed().unwrap().as_millis() >= 1000 {
+            println!(
+                "fps: {:>3}, frame: {:.3}ms",
+                window.get_fps(),
+                average_frame_time
+            );
+            time_since_last_metrics = SystemTime::now();
+        }
+
+        // break;
+    }
+}

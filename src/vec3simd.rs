@@ -2,6 +2,9 @@ use glam::{IVec3, UVec3, Vec3};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use wide::{f32x16, i32x16, u32x16};
 
+#[cfg(all(target_arch = "x86_64"))]
+use core::arch::x86_64::*;
+
 macro_rules! impl_vec3_simd_base {
     ($struct_name:ident, $simd_ty:ty, $glam_ty:ty) => {
         #[derive(Clone, Copy, Debug, Default)]
@@ -199,6 +202,55 @@ macro_rules! impl_vec3_simd_float {
             }
         }
     };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn gather_u32x16_avx2(data: &[u32], indices: u32x16, mask: u32x16) -> u32x16 {
+    unsafe {
+        // Reinterpret the 16-lane vectors as pairs of 256-bit AVX2 registers
+        let [idx_lo, idx_hi]: [__m256i; 2] = bytemuck::cast(indices);
+        let [mask_lo, mask_hi]: [__m256i; 2] = bytemuck::cast(mask);
+
+        let fallback = _mm256_setzero_si256();
+        let base_ptr = data.as_ptr() as *const i32;
+
+        // Gather lower 8 lanes and upper 8 lanes (SCALE = 4 bytes per u32)
+        let res_lo = _mm256_mask_i32gather_epi32::<4>(fallback, base_ptr, idx_lo, mask_lo);
+        let res_hi = _mm256_mask_i32gather_epi32::<4>(fallback, base_ptr, idx_hi, mask_hi);
+
+        return bytemuck::cast([res_lo, res_hi]);
+    }
+}
+
+#[inline(always)]
+fn gather_u32x16_scalar(data: &[u32], indices: u32x16, mask: u32x16) -> u32x16 {
+    // Portable scalar fallback for non-AVX2 targets (ARM NEON, SSE, etc.)
+    let idx_arr = indices.as_array();
+    let mask_arr = mask.as_array();
+    let mut out = [0u32; 16];
+
+    for lane in 0..16 {
+        if mask_arr[lane] != 0 {
+            out[lane] = data[idx_arr[lane] as usize];
+        }
+    }
+    u32x16::new(out)
+}
+
+#[inline(always)]
+pub fn gather_u32x16<const USE_AVX2: bool>(data: &[u32], indices: u32x16, mask: u32x16) -> u32x16 {
+    if USE_AVX2 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            gather_u32x16_avx2(data, indices, mask)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!()
+    } else {
+        gather_u32x16_scalar(data, indices, mask)
+    }
 }
 
 // Float vector (Base + Signed + Float)
