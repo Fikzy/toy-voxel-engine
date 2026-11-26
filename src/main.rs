@@ -2,7 +2,7 @@ pub mod vec3simd;
 
 use std::time::SystemTime;
 
-use glam::{Vec2, Vec3, vec3};
+use glam::{IVec3, Vec2, Vec3, ivec3, vec3};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 use wide::{f32x16, i32x16, u32x16};
 
@@ -201,29 +201,35 @@ fn main() {
     const VOXEL_SIZE: f32 = 1.0;
     const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE;
 
-    const VOLUME_EDGE: i32 = 32;
-    let volume_center = Vec3::splat((VOLUME_EDGE / 2) as f32) * VOXEL_SIZE;
-    let volume_min = volume_center - (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
-    let volume_max = volume_center + (VOLUME_EDGE / 2) as f32 * VOXEL_SIZE;
-    let mut volume: [u32; VOLUME_EDGE.pow(3) as usize] = [0; VOLUME_EDGE.pow(3) as usize]; // 4x4x4 volume
-    for i in 0..VOLUME_EDGE {
-        for j in 0..VOLUME_EDGE {
-            for k in 0..VOLUME_EDGE {
+    const VOLUME_EDGE: i32 = 64;
+    const VOLUME_DIM: IVec3 = ivec3(VOLUME_EDGE, 8, VOLUME_EDGE);
+    const VOLUME_SIZE: usize = (VOLUME_DIM.x * VOLUME_DIM.y * VOLUME_DIM.z) as usize;
+    let volume_center = VOLUME_DIM.as_vec3() / 2.0 * VOXEL_SIZE;
+    let volume_min = volume_center - VOLUME_DIM.as_vec3() / 2.0 * VOXEL_SIZE;
+    let volume_max = volume_center + VOLUME_DIM.as_vec3() / 2.0 * VOXEL_SIZE;
+
+    let mut volume: [u32; VOLUME_SIZE] = [0; VOLUME_SIZE]; // 4x4x4 volume
+    for i in 0..VOLUME_DIM.x {
+        for j in 0..VOLUME_DIM.y {
+            for k in 0..VOLUME_DIM.z {
                 let local_coord = Vec3::new(i as f32, j as f32, k as f32) + 0.5;
                 let centered_coord = local_coord - (VOLUME_EDGE / 2) as f32;
-                if centered_coord.length() >= VOLUME_EDGE as f32 * 0.6 {
+                if centered_coord.length() >= VOLUME_EDGE as f32 * 0.65
+                    || centered_coord.length() < VOLUME_EDGE as f32 * 0.4
+                {
                     // let ratio = centered_coord.length() / VOLUME_EDGE as f32;
                     // let mut color = Vec3::splat(ratio);
                     let color = vec3(
-                        i as f32 / VOLUME_EDGE as f32,
-                        j as f32 / VOLUME_EDGE as f32,
-                        k as f32 / VOLUME_EDGE as f32,
+                        i as f32 / VOLUME_DIM.x as f32,
+                        j as f32 / VOLUME_DIM.y as f32,
+                        k as f32 / VOLUME_DIM.z as f32,
                     );
                     let color_r = ((color.x * 255.0f32) as u32) << 16; // 0R00
                     let color_g = ((color.y * 255.0f32) as u32) << 08; // 00G0
                     let color_b = ((color.z * 255.0f32) as u32) << 00; // 000B
                     let color_u32 = color_r | color_g | color_b; // 0RGB
-                    volume[(i * VOLUME_EDGE.pow(2) + j * VOLUME_EDGE + k) as usize] = color_u32;
+                    let index = i + j * VOLUME_DIM.x + k * VOLUME_DIM.x * VOLUME_DIM.y;
+                    volume[index as usize] = color_u32;
                 }
             }
         }
@@ -387,7 +393,8 @@ fn main() {
                 let mut hit_data = u32x16::splat(0);
 
                 const SEGMENT_STEPS: usize = 16; // Tune: 16-32 gives smooth curves with <5% overhead
-                let inv_planet_radius = f32x16::splat(1.0 / (VOLUME_EDGE * 2) as f32); // Planet radius
+                // Should be "planet" radius, but probably need way bigger grid for this to work visually
+                let inv_planet_radius = f32x16::splat(1.0 / (VOLUME_EDGE * 2) as f32);
 
                 // Track exact floating-point position in unwrapped grid space
                 let mut pos = Vec3Simd::from(camera.origin); // Start at camera position
@@ -407,15 +414,15 @@ fn main() {
                         let local_coord = voxel - IVec3Simd::from(grid_min.as_ivec3());
 
                         let indices = local_coord.x
-                            + local_coord.y * i32x16::splat(VOLUME_EDGE)
-                            + local_coord.z * i32x16::splat(VOLUME_EDGE.pow(2));
+                            + local_coord.y * i32x16::splat(VOLUME_DIM.x)
+                            + local_coord.z * i32x16::splat(VOLUME_DIM.x * VOLUME_DIM.y);
 
                         let in_volume_bounds = local_coord.x.simd_ge(0)
-                            & local_coord.x.simd_lt(VOLUME_EDGE)
+                            & local_coord.x.simd_lt(VOLUME_DIM.x)
                             & local_coord.y.simd_ge(0)
-                            & local_coord.y.simd_lt(VOLUME_EDGE)
+                            & local_coord.y.simd_lt(VOLUME_DIM.y)
                             & local_coord.z.simd_ge(0)
-                            & local_coord.z.simd_lt(VOLUME_EDGE);
+                            & local_coord.z.simd_lt(VOLUME_DIM.z);
 
                         let sampled = if use_avx2 {
                             gather_u32x16::<true>(
